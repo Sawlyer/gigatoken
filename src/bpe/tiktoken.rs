@@ -17,6 +17,13 @@ use std::collections::HashMap;
 use std::fmt::{Debug, Formatter};
 use std::sync::Arc;
 
+#[derive(Clone, Copy)]
+struct CacheLimits {
+    short_entries: usize,
+    long_entries: usize,
+    arena_tokens: usize,
+}
+
 /// Byte-level BPE tokenizer (tiktoken / GPT-2 style).
 ///
 /// Initial symbols are individual bytes (0–255).  Merge priority is
@@ -59,6 +66,9 @@ pub struct Tokenizer {
     pretoken_cache: ShortPretokenCache,
     /// Fallback cache for pretokens longer than 15 bytes.
     pretoken_cache_long: HashMap<Box<[u8]>, (u32, u32), rustc_hash::FxBuildHasher>,
+    /// Worker forks freeze their caches at the capacities chosen from their
+    /// input share. The prototype remains unbounded for loader mutations.
+    cache_limits: Option<CacheLimits>,
     /// Scratch buffers reused across cache-missing pretokens so the merge loop
     /// performs no per-pretoken allocations.
     merge_scratch: MergeScratch,
@@ -329,6 +339,7 @@ impl Tokenizer {
             token_arena,
             pretoken_cache,
             pretoken_cache_long: HashMap::with_hasher(rustc_hash::FxBuildHasher {}),
+            cache_limits: None,
             merge_scratch: MergeScratch::default(),
             symbol_scratch: Vec::new(),
             pretokenizer_type: PretokenizerType::GPT2,
@@ -629,12 +640,11 @@ impl Tokenizer {
     /// default-sized worker rehashes its pretoken table through 6-7
     /// doublings — random scatter writes into a fresh zeroed allocation
     /// each time, on every worker at once; sizing from the input share
-    /// pays for the table exactly once. The estimates are capacity hints
-    /// only: every structure still grows past them as needed, and the
-    /// clamps keep tiny inputs at the default size. The short-table size
-    /// is a floor passed through the vocab seeding, so the seed
-    /// requirement and the workload estimate resolve to one table
-    /// construction (whichever is larger).
+    /// pays for the table exactly once. The estimates are hard cache limits:
+    /// misses stop being cached once a structure reaches its initial
+    /// capacity. The short-table size is a floor passed through the vocab
+    /// seeding, so the seed requirement and workload estimate resolve to one
+    /// table construction (whichever is larger).
     pub(crate) fn fork_sized(&self, expected_bytes: usize) -> Self {
         // Distinct short pretokens follow Heaps' law: ~1.3M at 1 GB and
         // ~5.5M at 10 GB of OWT-like text gives distinct(n) ≈ 3.45·n^0.62.
@@ -642,15 +652,13 @@ impl Tokenizer {
         // 1.4x headroom (self-paced chunk handout lets a fast core encode
         // more than its even share; the margin holds a >2x-oversubscribed
         // worker under the growth threshold before the table would resize).
-        // Still a capacity hint: the table grows past it at 3/4 load on
-        // corpora more diverse than the OWT calibration. Clamped to 2^22
-        // slots (128 MB) per worker.
+        // Clamped to 2^22 slots (128 MB) per worker.
         let distinct = 3.45 * (expected_bytes as f64).powf(0.62);
         let cache_slots = ((distinct * (4.0 / 3.0) * 1.4) as usize)
             .clamp(1 << 16, 1 << 22)
             .next_power_of_two();
-        let arena_cap = (expected_bytes / 256).min(1 << 24);
-        let long_cap = (expected_bytes / 8192).min(1 << 20);
+        let arena_cap = (expected_bytes / 256).clamp(1 << 16, 1 << 24);
+        let long_cap = (expected_bytes / 8192).clamp(1 << 10, 1 << 20);
         let mut token_arena = Vec::with_capacity(arena_cap);
         let mut pretoken_cache = Self::seeded_pretoken_cache(
             &self.vocab,
@@ -674,6 +682,13 @@ impl Tokenizer {
             &mut pretoken_cache,
             &mut token_arena,
         );
+        let pretoken_cache_long =
+            HashMap::with_capacity_and_hasher(long_cap, rustc_hash::FxBuildHasher {});
+        let cache_limits = CacheLimits {
+            short_entries: pretoken_cache.capacity() * 3 / 4,
+            long_entries: pretoken_cache_long.capacity(),
+            arena_tokens: token_arena.capacity(),
+        };
         Tokenizer {
             merges: Arc::clone(&self.merges),
             pair_ranks: self.pair_ranks.clone(),
@@ -683,10 +698,8 @@ impl Tokenizer {
             byte_remapping: self.byte_remapping.clone(),
             token_arena,
             pretoken_cache,
-            pretoken_cache_long: HashMap::with_capacity_and_hasher(
-                long_cap,
-                rustc_hash::FxBuildHasher {},
-            ),
+            pretoken_cache_long,
+            cache_limits: Some(cache_limits),
             merge_scratch: MergeScratch::default(),
             symbol_scratch: Vec::new(),
             pretokenizer_type: self.pretokenizer_type,
@@ -1247,8 +1260,19 @@ impl Tokenizer {
                 &mut buf,
             );
             let symbols = &buf[..n];
-            let (val, ext) = Self::pack_val(symbols, &mut self.token_arena);
-            self.pretoken_cache.insert_at(slot, key, h, val, ext);
+            let can_cache = match self.cache_limits {
+                Some(limits) => {
+                    self.pretoken_cache.len() < limits.short_entries
+                        && (pack_val_inline(symbols).is_some()
+                            || self.token_arena.len().saturating_add(symbols.len())
+                                <= limits.arena_tokens)
+                }
+                None => true,
+            };
+            if can_cache {
+                let (val, ext) = Self::pack_val(symbols, &mut self.token_arena);
+                self.pretoken_cache.insert_at(slot, key, h, val, ext);
+            }
             out.extend_from_slice(token_ids_as_u32s(symbols));
         } else {
             // Mirrors the long-pretoken arm of `encode_pretoken_miss`,
@@ -1268,9 +1292,19 @@ impl Tokenizer {
                 bpe_merge_symbols_ranked(&rm, symbols);
             }
             let len = symbols.len() as u32;
-            let offset = self.token_arena.len() as u32;
-            self.token_arena.extend_from_slice(symbols);
-            self.pretoken_cache_long.insert(bytes.into(), (offset, len));
+            let can_cache = match self.cache_limits {
+                Some(limits) => {
+                    self.pretoken_cache_long.len() < limits.long_entries
+                        && self.token_arena.len().saturating_add(symbols.len())
+                            <= limits.arena_tokens
+                }
+                None => true,
+            };
+            if can_cache {
+                let offset = self.token_arena.len() as u32;
+                self.token_arena.extend_from_slice(symbols);
+                self.pretoken_cache_long.insert(bytes.into(), (offset, len));
+            }
             out.extend_from_slice(token_ids_as_u32s(symbols));
         }
     }
@@ -1318,8 +1352,19 @@ impl Tokenizer {
                 &mut buf,
             );
             let symbols = &buf[..n];
-            let (val, ext) = Self::pack_val(symbols, &mut self.token_arena);
-            self.pretoken_cache.insert_at(slot, key, h, val, ext);
+            let can_cache = match self.cache_limits {
+                Some(limits) => {
+                    self.pretoken_cache.len() < limits.short_entries
+                        && (pack_val_inline(symbols).is_some()
+                            || self.token_arena.len().saturating_add(symbols.len())
+                                <= limits.arena_tokens)
+                }
+                None => true,
+            };
+            if can_cache {
+                let (val, ext) = Self::pack_val(symbols, &mut self.token_arena);
+                self.pretoken_cache.insert_at(slot, key, h, val, ext);
+            }
             out.extend_from_slice(token_ids_as_u32s(symbols));
         } else {
             // Long pretoken (> 15 bytes, rare): remap and run the merge
@@ -1359,9 +1404,19 @@ impl Tokenizer {
                 }
             }
             let len = symbols.len() as u32;
-            let offset = self.token_arena.len() as u32;
-            self.token_arena.extend_from_slice(symbols);
-            self.pretoken_cache_long.insert(bytes.into(), (offset, len));
+            let can_cache = match self.cache_limits {
+                Some(limits) => {
+                    self.pretoken_cache_long.len() < limits.long_entries
+                        && self.token_arena.len().saturating_add(symbols.len())
+                            <= limits.arena_tokens
+                }
+                None => true,
+            };
+            if can_cache {
+                let offset = self.token_arena.len() as u32;
+                self.token_arena.extend_from_slice(symbols);
+                self.pretoken_cache_long.insert(bytes.into(), (offset, len));
+            }
             out.extend_from_slice(token_ids_as_u32s(symbols));
         }
     }
@@ -1604,6 +1659,49 @@ mod tests {
             assert!(tokens.is_empty());
         });
         assert!(tokenizer.pretoken_cache_long.contains_key(&b""[..]));
+    }
+
+    #[test]
+    fn fork_caches_do_not_grow_past_initial_capacity() {
+        use crate::pretokenize::SpanIter;
+
+        let merges = HashMap::with_hasher(rustc_hash::FxBuildHasher {});
+        let vocab = (0..=u8::MAX).map(|byte| vec![byte]).collect();
+        let tokenizer = Tokenizer::new(merges, vocab, None);
+        let mut worker = tokenizer.fork_sized(8 << 20);
+        let (_, short_cap, _, long_cap, _, _, arena_cap) = worker.cache_mem_stats();
+
+        for i in 0..short_cap {
+            let bytes = (i as u32).to_le_bytes();
+            worker.memoized_encode(SpanIter([Pretoken(&bytes)].into_iter()), |tokens| {
+                assert_eq!(tokens.len(), bytes.len());
+            });
+        }
+
+        for i in 0..=long_cap {
+            let mut bytes = [b'x'; 16];
+            bytes[..8].copy_from_slice(&(i as u64).to_le_bytes());
+            worker.memoized_encode(SpanIter([Pretoken(&bytes)].into_iter()), |tokens| {
+                assert_eq!(tokens.len(), bytes.len());
+            });
+        }
+
+        let (_, final_short_cap, _, final_long_cap, _, _, final_arena_cap) =
+            worker.cache_mem_stats();
+        assert_eq!(final_short_cap, short_cap);
+        assert_eq!(final_long_cap, long_cap);
+        assert_eq!(final_arena_cap, arena_cap);
+
+        let saturated = worker.cache_mem_stats();
+        for i in 0..4096 {
+            let short = ((short_cap + i) as u32).to_le_bytes();
+            worker.memoized_encode(SpanIter([Pretoken(&short)].into_iter()), |_| {});
+
+            let mut long = [b'y'; 16];
+            long[..8].copy_from_slice(&((long_cap + i + 1) as u64).to_le_bytes());
+            worker.memoized_encode(SpanIter([Pretoken(&long)].into_iter()), |_| {});
+        }
+        assert_eq!(worker.cache_mem_stats(), saturated);
     }
 
     /// With no added tokens configured, `encode_with_added_tokens`'s piece
